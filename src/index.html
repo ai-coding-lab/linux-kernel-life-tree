@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Linux Kernel Life Tree</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #000; overflow: hidden;
+    font-family: "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic", system-ui, sans-serif; }
+  #stage { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  #fx { background: #000; display: block; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="fx" width="1080" height="1920"></canvas></div>
+<script>
+"use strict";
+(function () {
+  const canvas = document.getElementById("fx");
+  const ctx = canvas.getContext("2d");
+  const W = 1080, H = 1920, CX = W / 2;
+
+  function fit() {
+    const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+    canvas.style.width = (W * s) + "px"; canvas.style.height = (H * s) + "px";
+  }
+  window.addEventListener("resize", fit); fit();
+
+  // ---- helpers ----
+  function mulberry32(a){return function(){a|=0;a=(a+0x6D2B79F5)|0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};}
+  const rnd = mulberry32(20050416);
+  const rr = (a,b)=>a+(b-a)*rnd();
+  const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const easeInOut=t=>t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+  const easeOut=t=>1-Math.pow(1-t,3);
+  function rgba(c,a){return "rgba("+(c[0]|0)+","+(c[1]|0)+","+(c[2]|0)+","+a+")";}
+  function mix(a,b,t){return [lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];}
+
+  const C_BLUE=[0,200,255], C_GREEN=[70,235,150], C_LIME=[150,255,120],
+        C_YELLOW=[255,210,90], C_RED=[255,80,70], C_WHITE=[235,250,255];
+  // git-graph style palette: many distinct colors, cycled per branch (NOT fixed by version/era)
+  const PALETTE=[[0,200,255],[90,160,255],[180,120,255],[255,95,205],[255,110,90],[255,170,60],
+                 [255,225,70],[150,235,90],[60,225,160],[40,220,225],[120,150,255],[235,120,170]];
+  // commit-density color: green(low) -> yellow -> red(high)  (trunk only)
+  function densityColor(t){ t=clamp(t,0,1); return t<0.5 ? mix(C_GREEN,C_YELLOW,t/0.5) : mix(C_YELLOW,C_RED,(t-0.5)/0.5); }
+
+  // ---- layout ----
+  const TOP_Y = 300, BASE_Y = 1660;          // i=last .. i=0
+  let NM = 254;                               // month count
+  function yPix(i){ return BASE_Y - (BASE_Y - TOP_Y) * (i / (NM - 1)); }
+
+  // ---- data ----
+  let HIST=null, REACH=null, M=[], REL=[];
+  let maxCommits=1, maxMerges=1, maxActive=1, totContrib=1, totCommits=1, totMerges=1;
+  let branches=[], buckets=[], rimDots=[], captions=[], rootSegs=[];
+  let trunkGrad=null;   // precomputed green->red density gradient
+
+  function mAt(f){ // interpolate a month record at fractional index f
+    const i0=clamp(Math.floor(f),0,NM-1), i1=Math.min(i0+1,NM-1), t=f-i0;
+    const a=M[i0], b=M[i1];
+    return {
+      commits: lerp(a.commits,b.commits,t),
+      merges: lerp(a.merges,b.merges,t),
+      active: lerp(a.active,b.active,t),
+      cumCommits: lerp(a.cumCommits,b.cumCommits,t),
+      cumContrib: lerp(a.cumContrib,b.cumContrib,t)
+    };
+  }
+  function widthAt(f){ return 7 + (mAt(f).cumContrib/totContrib)*82; } // trunk thickness = cumulative contributors
+  // branch colors come from PALETTE per-branch (assigned in build)
+  function bucketOf(i){ // era color buckets (for batched glow)
+    if (i < 33) return 0;        // 2005-2007
+    if (i < 93) return 1;        // 2008-2012
+    if (i < 177) return 2;       // 2013-2019
+    return 3;                    // 2020+
+  }
+
+  function build(){
+    M = HIST.months; NM = M.length; REL = HIST.releases;
+    totContrib = HIST.totals.contributors; totCommits = HIST.totals.commits; totMerges = HIST.totals.merges;
+    maxCommits = Math.max(...M.map(d=>d.commits));
+    maxMerges = Math.max(...M.map(d=>d.merges));
+    maxActive = Math.max(...M.map(d=>d.active));
+
+    // branches: LANE-based git graph. Each branch peels off the mainline (curved fork connector),
+    // runs straight up its own vertical lane (with commit dots), then merges back (curved connector).
+    // Lane slots are allocated/recycled like a real git graph; colors cycle per branch.
+    branches=[]; buckets=Array.from({length:PALETTE.length},()=>[]);
+    const PXPM=(BASE_Y-TOP_Y)/(NM-1);        // pixels per month
+    const MAXSLOT=10, BASE=28, GAP=22;       // lane geometry
+    const leftEnd=[], rightEnd=[];           // per-slot: end-month of branch currently occupying it
+    function assignSlot(lanes,i,j){
+      for(let s=0;s<lanes.length;s++){ if(lanes[s]<=i){ lanes[s]=j; return s; } }
+      if(lanes.length<MAXSLOT){ lanes.push(j); return lanes.length-1; }
+      let m=0; for(let s=1;s<lanes.length;s++) if(lanes[s]<lanes[m]) m=s; lanes[m]=j; return m;  // recycle soonest-free
+    }
+    let palIdx=0, side=1;
+    for (const d of M){
+      const n = Math.min(Math.round(d.merges/350), 2);       // few, clean feature lanes
+      for (let k=0;k<n;k++){
+        side=-side;
+        const dur = rr(5,12);
+        const j = Math.min(d.i+dur, NM-1);
+        if (j <= d.i+2) continue;
+        const lanes = side<0?leftEnd:rightEnd;
+        const slot = assignSlot(lanes, d.i, j);
+        const laneX = CX + side*(BASE + slot*GAP);
+        const yi=yPix(d.i), yj=yPix(j);
+        const ramp = Math.min((1.6+slot*0.7)*PXPM, (yi-yj)*0.4);   // connector height (steeper for outer lanes)
+        const forkTopY=yi-ramp, mergeBotY=yj+ramp;
+        const x0=CX+side*widthAt(d.i)/2, x3=CX+side*widthAt(j)/2;
+        palIdx=(palIdx+1)%PALETTE.length;
+        const dotM=[], dotY=[];
+        for(const f of [0.0,0.33,0.66,1.0]){ dotM.push(d.i+(j-d.i)*(0.1+f*0.8)); dotY.push(lerp(forkTopY,mergeBotY,f)); }
+        const b={ i:d.i, j, pal:palIdx, laneX, x0, y0:yi, x3, y3:yj, forkTopY, mergeBotY, dotM, dotY,
+          fc1x:x0+(laneX-x0)*0.55, fc1y:yi, fc2x:laneX, fc2y:yi-ramp*0.45,   // fork bezier controls
+          mc1x:laneX, mc1y:yj+ramp*0.45, mc2x:x3+(laneX-x3)*0.55, mc2y:yj }; // merge bezier controls
+        branches.push(b); buckets[palIdx].push(b);
+      }
+    }
+
+    // world-rim contributor origins
+    rimDots=[];
+    for (let i=0;i<80;i++){
+      const e=Math.floor(rnd()*4),m=24; let x,y;
+      if(e===0){x=rr(m,W-m);y=rr(m,170);}
+      else if(e===1){x=rr(W-170,W-m);y=rr(190,H-460);}
+      else if(e===2){x=rr(m,W-m);y=rr(H-430,H-300);}
+      else{x=rr(m,170);y=rr(190,H-460);}
+      rimDots.push({x,y,ph:rr(0,6.28),sp:rr(0.6,1.6)});
+    }
+
+    // editorial era annotations (non-causal context). year -> month index
+    function idxOfYear(y){ for(const d of M){ if(d.m.startsWith(""+y)) return d.i; } return 0; }
+    // time-synced narration captions (general audience; Android/AI framed as "時代の変化", non-causal)
+    captions=[
+      {y:2005, text:"2005年 “Git”で世界中が同時に改良", sub:"一人の趣味から、地球規模の共同制作へ"},
+      {y:2008, text:"スマホの時代へ", sub:"Androidの中身はLinux（時代の変化）"},
+      {y:2011, text:"参加した開発者は のべ1万人を突破", sub:""},
+      {y:2013, text:"クラウド／コンテナの時代", sub:"世界中のサーバーを支える"},
+      {y:2015, text:"テレビ・車・ルーターの中にもLinux", sub:""},
+      {y:2017, text:"世界のスパコン TOP500 が100% Linuxに", sub:""},
+      {y:2020, text:"AIの時代へ", sub:"巨大な計算を動かす土台に（時代の変化）"},
+      {y:2022, text:"より安全に — 新しい言語 Rust も導入", sub:""},
+      {y:2024, text:"30年以上、いまも毎日進化中", sub:""}
+    ];
+    for(const c of captions) c.i=idxOfYear(c.y);
+
+    // root system (pre-2005, symbolic): organic tapering taproots with recursive sub-roots
+    rootSegs=[];
+    function growRoot(x,y,ang,len,w,depth){
+      const ex=x+Math.sin(ang)*len, ey=y+Math.cos(Math.abs(ang))*len*0.55+len*0.5;
+      const cx=x+Math.sin(ang)*len*0.45+rr(-12,12), cy=y+len*0.55;
+      rootSegs.push({x0:x,y0:y,cx,cy,x1:ex,y1:ey,w});
+      if(depth>0){ const nb=2+(rnd()<0.5?1:0);
+        for(let b=0;b<nb;b++) growRoot(ex,ey, ang+(b-(nb-1)/2)*0.55+rr(-0.15,0.15), len*rr(0.55,0.78), w*0.6, depth-1); }
+    }
+    const taps=6;
+    for(let i=0;i<taps;i++){ const a=(i/(taps-1)-0.5)*1.8; growRoot(CX+a*26, BASE_Y, a*0.85, rr(74,116), 11, 2); }
+
+    // precompute trunk density gradient (green=low -> red=high) with brightness contrast for 濃淡
+    trunkGrad = ctx.createLinearGradient(0, BASE_Y, 0, TOP_Y);
+    for (let i=0;i<NM;i++){
+      const tD=M[i].commits/maxCommits, c=densityColor(tD), b=0.42+0.85*tD;  // low=dark, high=bright
+      trunkGrad.addColorStop(i/(NM-1), rgba([c[0]*b,c[1]*b,c[2]*b],0.97));
+    }
+  }
+
+  // ===== particle pools =====
+  const glints=[], risers=[], contribs=[], rings=[], sparks=[];
+  const acc={g:0,r:0,c:0};
+  let lastFront=0, ambientAcc=0;
+  // round-number milestones -> impact effect (flash + shake + big pop)
+  const MILES=[{v:100000,k:'cumCommits',label:'件の変更・追加'},{v:500000,k:'cumCommits',label:'件の変更・追加'},
+               {v:1000000,k:'cumCommits',label:'件の変更・追加'},{v:10000,k:'cumContrib',label:'人の開発者'},
+               {v:20000,k:'cumContrib',label:'人の開発者'},{v:30000,k:'cumContrib',label:'人の開発者'}];
+  let milesFired=new Array(MILES.length).fill(false), impact=null, shakeT=0;
+
+  function spawnGlint(front){
+    if (!branches.length) return;
+    let b=null;
+    for(let tries=0;tries<6;tries++){ const c=branches[(Math.random()*branches.length)|0]; if(c.i<=front){b=c;break;} }
+    if(!b) return;
+    const merged=front>=b.j;
+    const yTop = merged ? b.mergeBotY : clamp(yPix(front), b.mergeBotY, b.forkTopY);
+    glints.push({laneX:b.laneX, x0:b.x0, yi:b.y0, yTop, p:rr(0.4,1),
+                 dp:-(0.012+Math.random()*0.02), col:PALETTE[b.pal], size:rr(1.6,3)});
+  }
+  function spawnRiser(front){
+    const i=Math.random()*front;
+    risers.push({i,vi:rr(0.15,0.4),life:1,col:mix(C_GREEN,C_BLUE,Math.random()),size:rr(1.4,3)});
+  }
+  function spawnContrib(front){
+    const d=rimDots[(Math.random()*rimDots.length)|0];
+    const ti=lerp(Math.max(0,front-6),front,Math.random());
+    contribs.push({x:d.x,y:d.y,tx:CX+(Math.random()<0.5?-1:1)*widthAt(ti)/2,ty:yPix(ti),t:0,sp:rr(0.012,0.024),col:mix(C_GREEN,C_WHITE,0.3)});
+  }
+  function fireRing(i,major){
+    rings.push({x:CX,y:yPix(i),t:0,major,w0:widthAt(i)});
+    for(let k=0;k<(major?20:10);k++){const a=Math.random()*6.28,s=rr(2,major?7:4);
+      sparks.push({x:CX,y:yPix(i),vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,col:major?C_WHITE:C_YELLOW,size:rr(2,4)});}
+  }
+
+  // ===== timeline =====
+  // composition: zoom in and FOLLOW the growth front (the chaos) the whole time,
+  // then pull back at the end to reveal the entire tree.
+  const ZOOM=2.3, BASE_ANCHOR=0.80*H, TOP_ANCHOR=0.16*H;  // base pinned low; front kept high once tall
+  const GROW_DUR=26.0, ZO0=32.0, ZO1=35.5;// growth seconds (slower, room for captions), then zoom-out
+  const T_INTRO_IN=2.2, T_INTRO_OUT=5.3, T_SIM_START=5.4; // intro plays BEFORE the simulation starts
+  const T_REACH=36.5, T_CTA=40.5, LOOP=46; // full-tree reveal -> reach -> CTA
+  let cam={z:1,tx:0,ty:0};
+
+  // simulation (growth) does not begin until the intro view has finished
+  function growthTime(t){ return t < T_SIM_START ? 0 : (t - T_SIM_START); }
+  function frontAt(t){ return clamp(lerp(0,NM-1, growthTime(t)/GROW_DUR),0,NM-1); }
+  // ty = max(pin base at bottom, keep front near top): early -> base pinned & tree grows up;
+  // once the tree outgrows the view -> camera scrolls up following the front (the chaos).
+  function followTy(front,z){ return Math.max(BASE_ANCHOR - BASE_Y*z, TOP_ANCHOR - yPix(front)*z); }
+  function computeCamera(t,front){
+    if(t>=ZO0){                           // pull back to reveal the whole tree
+      const e=easeInOut(clamp((t-ZO0)/(ZO1-ZO0),0,1)), z=lerp(ZOOM,1,e);
+      return { z, tx:CX*(1-z), ty:lerp(followTy(NM-1,ZOOM), 0, e) };
+    }
+    return { z:ZOOM, tx:CX*(1-ZOOM), ty:followTy(front,ZOOM) };
+  }
+
+  // ===== render =====
+  function drawBg(t){
+    const g=ctx.createRadialGradient(CX,980,120,CX,980,1180);
+    g.addColorStop(0,"rgba(6,22,30,0.5)"); g.addColorStop(0.5,"rgba(3,11,16,0.32)"); g.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+    ctx.save(); ctx.globalCompositeOperation="lighter";
+    for(const d of rimDots){ const tw=0.3+0.7*(0.5+0.5*Math.sin(t*d.sp+d.ph));
+      ctx.fillStyle=rgba(C_BLUE,0.09*tw); ctx.beginPath(); ctx.arc(d.x,d.y,2.1,0,6.28); ctx.fill(); }
+    ctx.restore();
+  }
+
+  function drawRoots(front,t){
+    ctx.save(); ctx.lineCap="round"; ctx.lineJoin="round";
+    // soil glow
+    const sg=ctx.createRadialGradient(CX,BASE_Y+50,20,CX,BASE_Y+50,400);
+    sg.addColorStop(0,"rgba(34,58,40,0.5)"); sg.addColorStop(0.55,"rgba(18,32,22,0.28)"); sg.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle=sg; ctx.fillRect(0,BASE_Y-30,W,600);
+    // roots (outer glow pass)
+    ctx.shadowColor="rgba(70,150,100,0.5)"; ctx.shadowBlur=8;
+    for(const r of rootSegs){
+      ctx.strokeStyle="rgba(92,140,96,0.55)"; ctx.lineWidth=r.w;
+      ctx.beginPath(); ctx.moveTo(r.x0,r.y0); ctx.quadraticCurveTo(r.cx,r.cy,r.x1,r.y1); ctx.stroke();
+    }
+    // brighter inner core on the thick taproots
+    ctx.shadowBlur=3;
+    for(const r of rootSegs){ if(r.w>=6.5){ ctx.strokeStyle="rgba(160,205,160,0.32)"; ctx.lineWidth=r.w*0.4;
+      ctx.beginPath(); ctx.moveTo(r.x0,r.y0); ctx.quadraticCurveTo(r.cx,r.cy,r.x1,r.y1); ctx.stroke(); } }
+    // slow nutrient motes rising from the roots into the trunk base
+    ctx.globalCompositeOperation="lighter"; ctx.shadowBlur=6; ctx.shadowColor="rgba(110,220,150,0.8)";
+    for(let i=0;i<10;i++){ const ph=(t*0.35+i*0.61)%1; const rx=CX+Math.sin(i*2.1)*70*(1-ph);
+      ctx.fillStyle="rgba(150,235,170,"+(0.5*(1-ph))+")"; ctx.beginPath(); ctx.arc(rx, BASE_Y+120*(1-ph), 2.2,0,6.28); ctx.fill(); }
+    ctx.globalCompositeOperation="source-over"; ctx.shadowBlur=0;
+    ctx.fillStyle="rgba(135,180,150,0.65)"; ctx.font="600 22px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("1991〜2004 ・ 起源（Git以前 ＝ 根）", CX, BASE_Y+200);
+    ctx.restore();
+  }
+
+  function drawTrunk(front,t){
+    const top={x:CX,y:yPix(front),w:widthAt(front)};
+    const fi=Math.floor(front);
+    const heat=mAt(front).commits/maxCommits;
+    const dcol=densityColor(heat);                            // current month commit density
+    ctx.save();
+    ctx.shadowColor=rgba(dcol,0.9); ctx.shadowBlur=24+heat*40+Math.sin(t*6)*7;   // pulsing heat glow
+    ctx.fillStyle=trunkGrad; ctx.beginPath();
+    // left edge up
+    ctx.moveTo(CX-widthAt(0)/2, BASE_Y);
+    for(let i=1;i<=fi;i++) ctx.lineTo(CX-widthAt(i)/2, yPix(i));
+    ctx.lineTo(top.x-top.w/2, top.y);
+    ctx.lineTo(top.x+top.w/2, top.y);
+    for(let i=fi;i>=1;i--) ctx.lineTo(CX+widthAt(i)/2, yPix(i));
+    ctx.lineTo(CX+widthAt(0)/2, BASE_Y);
+    ctx.closePath(); ctx.fill();
+    // core highlight
+    ctx.shadowBlur=14; ctx.shadowColor=rgba(C_WHITE,0.7);
+    ctx.strokeStyle=rgba(C_WHITE,0.4); ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(CX,BASE_Y); ctx.lineTo(top.x,top.y); ctx.stroke();
+    ctx.restore();
+    // growing tip glow
+    ctx.save(); ctx.globalCompositeOperation="lighter";
+    const tg=ctx.createRadialGradient(top.x,top.y,0,top.x,top.y,55);
+    tg.addColorStop(0,rgba(C_WHITE,0.6)); tg.addColorStop(0.4,rgba(dcol,0.4)); tg.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle=tg; ctx.beginPath(); ctx.arc(top.x,top.y,55,0,6.28); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBranches(front){
+    ctx.save(); ctx.lineCap="round"; ctx.lineJoin="round"; ctx.lineWidth=2.4;
+    for(let p=0;p<PALETTE.length;p++){
+      const col=PALETTE[p], arr=buckets[p];
+      // 1) lane lines (curved fork -> vertical lane -> curved merge)
+      ctx.beginPath();
+      for(const b of arr){
+        if(b.i>front) continue;
+        const merged=front>=b.j;
+        const curTop = merged ? b.mergeBotY : clamp(yPix(front), b.mergeBotY, b.forkTopY);
+        ctx.moveTo(b.x0,b.y0);
+        ctx.bezierCurveTo(b.fc1x,b.fc1y,b.fc2x,b.fc2y, b.laneX,b.forkTopY);  // peel off mainline
+        ctx.lineTo(b.laneX, curTop);                                         // vertical lane
+        if(merged) ctx.bezierCurveTo(b.mc1x,b.mc1y,b.mc2x,b.mc2y, b.x3,b.y3);// merge back
+      }
+      ctx.strokeStyle=rgba(col,0.85);
+      ctx.shadowColor=rgba(col,0.75); ctx.shadowBlur=6;
+      ctx.stroke();
+      // 2) commit dots on the lane (batched fill per color)
+      ctx.beginPath();
+      for(const b of arr){
+        if(b.i>front) continue;
+        for(let q=0;q<b.dotM.length;q++){ if(b.dotM[q]<=front){ const y=b.dotY[q]; ctx.moveTo(b.laneX+2.7,y); ctx.arc(b.laneX,y,2.7,0,6.28); } }
+      }
+      ctx.fillStyle=rgba(col,0.98);
+      ctx.shadowColor=rgba(col,0.9); ctx.shadowBlur=5;
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawParticles(front,t,dt,intensity){
+    ctx.save(); ctx.globalCompositeOperation="lighter";
+    const a=mAt(front);
+    acc.g += dt*(12+ (a.commits/maxCommits)*160)*intensity;   // commit light density
+    acc.r += dt*(9+ (a.commits/maxCommits)*80)*intensity;     // trunk blood-flow
+    acc.c += dt*(7+ (a.active/maxActive)*95)*intensity;       // contributors flying in
+    while(acc.g>=1 && glints.length<840){ spawnGlint(front); acc.g--; } acc.g=Math.min(acc.g,6);
+    while(acc.r>=1 && risers.length<420){ spawnRiser(front); acc.r--; } acc.r=Math.min(acc.r,6);
+    while(acc.c>=1 && contribs.length<440){ spawnContrib(front); acc.c--; } acc.c=Math.min(acc.c,6);
+
+    for(let i=glints.length-1;i>=0;i--){const g=glints[i]; g.p+=g.dp;
+      if(g.p<=0){ sparks.push({x:g.x0,y:g.yi,vx:rr(-1,1),vy:rr(-1.4,-0.2),life:1,col:g.col,size:2}); glints.splice(i,1); continue;}
+      const y=lerp(g.yi,g.yTop,g.p);
+      const x=g.p<0.2 ? lerp(g.x0,g.laneX,g.p/0.2) : g.laneX;   // flows down the lane, then into the trunk
+      ctx.fillStyle=rgba(g.col,0.9); ctx.beginPath(); ctx.arc(x,y,g.size,0,6.28); ctx.fill(); }
+
+    for(let i=risers.length-1;i>=0;i--){const r=risers[i]; r.i+=r.vi; r.life-=0.004;
+      if(r.i>=front||r.life<=0){ risers.splice(i,1); continue;}
+      const x=CX+Math.sin(r.i*0.6+t)*(widthAt(r.i)*0.18), y=yPix(r.i);
+      ctx.fillStyle=rgba(r.col,0.5*r.life); ctx.beginPath(); ctx.arc(x,y,r.size,0,6.28); ctx.fill(); }
+
+    for(let i=contribs.length-1;i>=0;i--){const c=contribs[i]; c.t+=c.sp; const te=c.t*c.t;
+      const x=lerp(c.x,c.tx,te), y=lerp(c.y,c.ty,te);
+      ctx.strokeStyle=rgba(c.col,0.30*(1-c.t)); ctx.lineWidth=2.0;
+      ctx.beginPath(); ctx.moveTo(lerp(c.x,c.tx,Math.max(0,te-0.09)),lerp(c.y,c.ty,Math.max(0,te-0.09))); ctx.lineTo(x,y); ctx.stroke();
+      ctx.fillStyle=rgba(c.col,0.9); ctx.beginPath(); ctx.arc(x,y,2.9,0,6.28); ctx.fill();
+      if(c.t>=1){ sparks.push({x:c.tx,y:c.ty,vx:rr(-1.4,1.4),vy:rr(-1.8,0),life:1,col:C_WHITE,size:2}); contribs.splice(i,1);} }
+
+    for(let i=sparks.length-1;i>=0;i--){const s=sparks[i]; s.x+=s.vx; s.y+=s.vy; s.vy+=0.05; s.life-=0.03;
+      if(s.life<=0){sparks.splice(i,1);continue;}
+      ctx.fillStyle=rgba(s.col,s.life); ctx.beginPath(); ctx.arc(s.x,s.y,s.size*s.life,0,6.28); ctx.fill(); }
+    ctx.restore();
+  }
+
+  function updateRings(front,t,dt){
+    if(front < lastFront-1){ milesFired.fill(false); impact=null; }     // loop wrap reset
+    if(lastFront<front){
+      for(const r of REL){ if(lastFront<r.i && front>=r.i) fireRing(r.i,r.major); }
+      const pc=mAt(lastFront), cc=mAt(front);                           // round-number milestones
+      for(let mi=0;mi<MILES.length;mi++){ if(milesFired[mi])continue; const ms=MILES[mi];
+        if(pc[ms.k]<ms.v && cc[ms.k]>=ms.v){ milesFired[mi]=true; impact={v:ms.v,label:ms.label,life:1.9}; shakeT=0.4;
+          for(let q=0;q<28;q++){ const a=Math.random()*6.28, s=rr(2,9);
+            sparks.push({x:CX,y:yPix(front),vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,col:C_WHITE,size:rr(2,4.5)}); } } }
+      // merge absorption pops when the growth front passes a branch's merge month
+      if(sparks.length<360){
+        for(const b of branches){ if(lastFront<b.j && front>=b.j){
+          for(let k=0;k<4;k++){ const a=Math.random()*6.28, s=rr(1,3.2);
+            sparks.push({x:b.x3,y:b.y3,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,col:PALETTE[b.pal],size:rr(1.4,2.8)}); }
+        }}
+      }
+    }
+    else if(front>=NM-1.001){ ambientAcc+=dt; if(ambientAcc>1.4){ ambientAcc=0; const r=REL[(Math.random()*REL.length)|0]; fireRing(r.i,r.major);} }
+    lastFront=front;
+    ctx.save(); ctx.globalCompositeOperation="lighter";
+    for(let i=rings.length-1;i>=0;i--){const r=rings[i]; r.t+=dt/(r.major?1.6:1.2);
+      if(r.t>=1){rings.splice(i,1);continue;}
+      const rad=(r.w0/2)+easeOut(r.t)*(r.major?140:80), al=(1-r.t)*(r.major?0.9:0.65);
+      ctx.strokeStyle=rgba(r.major?C_WHITE:C_YELLOW,al); ctx.lineWidth=r.major?4:2.5;
+      ctx.shadowColor=rgba(r.major?C_WHITE:C_YELLOW,al); ctx.shadowBlur=18;
+      ctx.beginPath(); ctx.arc(r.x,r.y,rad,0,6.28); ctx.stroke(); }
+    ctx.restore();
+  }
+
+  // version tags beside the trunk (major releases passed so far)
+  function drawVersionTags(front){
+    // screen-space, projected through camera; pushed away from the tree with a backing plate
+    ctx.save(); ctx.textBaseline="middle";
+    for(const r of REL){
+      if(!r.major || r.i>front) continue;
+      const sx=(CX-widthAt(r.i)/2)*cam.z+cam.tx, sy=yPix(r.i)*cam.z+cam.ty;
+      if(sy<90||sy>H-170) continue;                 // only when on screen
+      const tx=sx-78;                                // pushed clear of the trunk
+      // connector + node
+      ctx.strokeStyle="rgba(190,225,240,0.55)"; ctx.lineWidth=2; ctx.shadowBlur=0;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(tx,sy); ctx.stroke();
+      ctx.fillStyle="rgba(255,255,255,0.9)"; ctx.beginPath(); ctx.arc(sx,sy,4,0,6.28); ctx.fill();
+      // measure for backing plate
+      ctx.font="900 40px sans-serif"; const wv=ctx.measureText(r.version).width;
+      ctx.font="600 22px sans-serif"; const ws=ctx.measureText(r.date.slice(0,7)).width;
+      const pw=Math.max(wv,ws)+30, ph=72;
+      rRect(tx-pw, sy-ph/2, pw, ph, 12); ctx.fillStyle="rgba(6,12,18,0.84)"; ctx.fill();
+      ctx.lineWidth=2; ctx.strokeStyle="rgba(150,200,220,0.4)"; ctx.shadowBlur=0; ctx.stroke();
+      // text (right-aligned to sit inside the plate)
+      ctx.textAlign="right";
+      ctx.font="900 40px sans-serif"; ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_WHITE,0.85); ctx.shadowBlur=10;
+      ctx.fillText(r.version, tx-15, sy-10);
+      ctx.font="600 22px sans-serif"; ctx.fillStyle="rgba(190,225,240,0.92)"; ctx.shadowBlur=3;
+      ctx.fillText(r.date.slice(0,7), tx-15, sy+20);
+    }
+    ctx.restore();
+  }
+
+  // half-year guide lines (screen space, projected through camera; Jan labelled with year)
+  function drawTimeGuides(front){
+    ctx.save();
+    for(let i=0;i<NM;i++){
+      if(i>front+0.5) break;
+      const mm=M[i].m, isJan=mm.endsWith("-01"), isJul=mm.endsWith("-07");
+      if(!isJan&&!isJul) continue;
+      const sy=yPix(i)*cam.z+cam.ty;
+      if(sy<30||sy>H-150) continue;
+      ctx.strokeStyle=isJan?"rgba(120,165,185,0.20)":"rgba(120,165,185,0.10)";
+      ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(0,sy); ctx.lineTo(W,sy); ctx.stroke();
+      if(isJan){ ctx.fillStyle="rgba(175,215,235,0.55)"; ctx.font="700 24px sans-serif"; ctx.textAlign="left";
+        ctx.fillText(mm.slice(0,4), 22, sy-8); }
+    }
+    ctx.restore();
+  }
+
+  // round-number impact overlay (white flash + scale pop), driven by impact.life
+  function drawImpact(){
+    if(!impact) return;
+    const life=impact.life;                                   // 1.9 -> 0
+    const flash=clamp((life-1.65)/0.25,0,1);
+    if(flash>0){ ctx.save(); ctx.fillStyle="rgba(255,255,255,"+(flash*0.55)+")"; ctx.fillRect(0,0,W,H); ctx.restore(); }
+    const appear=clamp((1.9-life)/0.18,0,1), scale=lerp(1.5,1,easeOut(appear)), alpha=clamp(life/0.5,0,1);
+    ctx.save(); ctx.globalAlpha=alpha; ctx.textAlign="center";
+    ctx.translate(CX,700); ctx.scale(scale,scale);
+    // opaque backing plate
+    rRect(-385,-122,770,214,24); ctx.fillStyle="rgba(6,11,18,0.9)"; ctx.fill();
+    ctx.lineWidth=3; ctx.strokeStyle=rgba(C_YELLOW,0.85); ctx.shadowColor=rgba(C_YELLOW,0.7); ctx.shadowBlur=20; ctx.stroke();
+    ctx.shadowBlur=0;
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_YELLOW,0.9); ctx.shadowBlur=24; ctx.font="900 118px sans-serif";
+    ctx.fillText(impact.v.toLocaleString("en-US"), 0, -4);
+    ctx.font="800 44px sans-serif"; ctx.fillStyle=rgba(C_YELLOW,1); ctx.shadowColor=rgba(C_RED,0.85); ctx.shadowBlur=14;
+    ctx.fillText(impact.label+" 突破！", 0, 62);
+    ctx.restore();
+  }
+
+  function drawECG(front,t){
+    const gy=1800, gh=110, x0=60, x1=W-60;
+    ctx.save();
+    ctx.strokeStyle="rgba(40,120,110,0.22)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(x0,gy); ctx.lineTo(x1,gy); ctx.stroke();
+    ctx.globalCompositeOperation="lighter"; ctx.shadowColor=rgba(C_GREEN,0.85); ctx.shadowBlur=10; ctx.lineWidth=2.4;
+    ctx.beginPath();
+    const N=240;
+    for(let k=0;k<=N;k++){ const f=lerp(0,front,k/N); const px=lerp(x0,x1,f/(NM-1));
+      const d=mAt(f); const amp=(d.commits/maxCommits)*gh*0.78;
+      const rip=Math.sin(f*1.4+t*6)*amp*0.22;
+      const py=gy-amp-rip;
+      if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+    ctx.strokeStyle=rgba(mix(C_GREEN,C_BLUE,(mAt(front).active/maxActive)*0.6),0.95); ctx.stroke();
+    const fx=lerp(x0,x1,front/(NM-1)), fAmp=(mAt(front).commits/maxCommits)*gh*0.78;
+    ctx.fillStyle=rgba(C_WHITE,0.9); ctx.beginPath(); ctx.arc(fx,gy-fAmp-Math.abs(Math.sin(t*8)*5),4+Math.sin(t*10)*1.5,0,6.28); ctx.fill();
+    ctx.shadowBlur=0; ctx.globalCompositeOperation="source-over";
+    ctx.fillStyle="rgba(150,200,190,0.7)"; ctx.font="600 22px sans-serif"; ctx.textAlign="left";
+    ctx.fillText("変更・追加の活動の推移  ｜ 縦=月ごとの変更数 ・ ●=現在位置", x0, gy+52);
+    ctx.fillStyle="rgba(120,160,150,0.6)"; ctx.font="600 18px sans-serif";
+    ctx.fillText("2005", x0, gy+78); ctx.textAlign="right"; ctx.fillText("2026", x1, gy+78);
+    ctx.restore();
+  }
+
+  function fmt(n){return Math.round(n).toLocaleString("en-US");}
+  function drawHUD(front){
+    const d=mAt(front), ym=M[clamp(Math.round(front),0,NM-1)].m;
+    const yV=150, yL=184;
+    ctx.save();
+    // readability bar behind the top counters
+    const bg=ctx.createLinearGradient(0,0,0,225); bg.addColorStop(0,"rgba(0,0,0,0.58)"); bg.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle=bg; ctx.fillRect(0,0,W,225);
+    ctx.textAlign="left";
+    // 3 cells side by side: time | contributors | commits
+    ctx.shadowColor=rgba(C_WHITE,0.7); ctx.shadowBlur=10; ctx.fillStyle="#fff"; ctx.font="800 42px sans-serif";
+    ctx.fillText(ym.slice(0,4)+"."+ym.slice(5), 48, yV);
+    ctx.shadowBlur=3; ctx.fillStyle="rgba(185,215,230,0.85)"; ctx.font="600 20px sans-serif";
+    ctx.fillText("時点（年.月）", 50, yL);
+
+    ctx.shadowColor=rgba(C_GREEN,0.8); ctx.shadowBlur=10; ctx.fillStyle=rgba(C_GREEN,1); ctx.font="800 42px sans-serif";
+    ctx.fillText(fmt(d.cumContrib), 392, yV);
+    ctx.shadowBlur=3; ctx.fillStyle="rgba(200,255,220,0.85)"; ctx.font="600 20px sans-serif";
+    ctx.fillText("のべ開発者（人）", 394, yL);
+
+    ctx.shadowColor=rgba(C_BLUE,0.8); ctx.shadowBlur=10; ctx.fillStyle=rgba(C_BLUE,1); ctx.font="800 42px sans-serif";
+    ctx.fillText(fmt(d.cumCommits), 716, yV);
+    ctx.shadowBlur=3; ctx.fillStyle="rgba(190,235,255,0.85)"; ctx.font="600 20px sans-serif";
+    ctx.fillText("変更・追加（件）", 718, yL);
+    ctx.restore();
+  }
+
+  function drawHookTelop(t){
+    let a=1; if(t<0.25)a=t/0.25; if(t>2.4)a=clamp((3.0-t)/0.6,0,1); if(a<=0)return;
+    ctx.save(); ctx.globalAlpha=a; ctx.textAlign="left"; const x=56,y=640;
+    ctx.fillStyle=rgba(C_GREEN,0.95); ctx.shadowColor=rgba(C_GREEN,0.9); ctx.shadowBlur=20; ctx.font="900 82px sans-serif";
+    ctx.fillText("世界最大級の", x, y);
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_BLUE,0.9); ctx.fillText("共同開発", x, y+94);
+    ctx.shadowBlur=8; ctx.font="700 32px sans-serif"; ctx.fillStyle="rgba(210,245,255,0.95)";
+    ctx.fillText("Linux カーネルを30年以上、世界中で育て続けた", x, y+152);
+    ctx.restore();
+  }
+
+  function drawIntro(t){
+    let a=0;
+    if(t>=T_INTRO_IN&&t<T_INTRO_IN+0.5)a=(t-T_INTRO_IN)/0.5;
+    else if(t>=T_INTRO_IN+0.5&&t<T_INTRO_OUT-0.5)a=1;
+    else if(t>=T_INTRO_OUT-0.5&&t<T_INTRO_OUT)a=clamp((T_INTRO_OUT-t)/0.5,0,1);
+    if(a<=0)return;
+    ctx.save(); ctx.globalAlpha=a; ctx.fillStyle="rgba(0,0,0,0.64)"; ctx.fillRect(0,0,W,H);
+    ctx.textAlign="center"; ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_GREEN,0.9); ctx.shadowBlur=18;
+    ctx.font="800 56px sans-serif"; ctx.fillText("LinuxのGit履歴を", CX, 690);
+    ctx.fillStyle=rgba(C_GREEN,1); ctx.shadowColor=rgba(C_BLUE,0.9); ctx.fillText("生命体の成長として可視化", CX, 764);
+    ctx.shadowBlur=6; ctx.font="600 30px sans-serif"; ctx.fillStyle="rgba(210,245,255,0.92)";
+    ctx.fillText("Linux = 世界中の機械で動くソフトの“核”", CX, 822);
+    ctx.font="600 26px sans-serif"; ctx.fillStyle="rgba(180,230,200,0.92)";
+    ctx.fillText("オープンソース ＝ 世界中の人が無償で公開・改良する文化", CX, 866);
+    const rows=[["変更・追加","光の粒",C_GREEN],["枝分かれ","枝",C_BLUE],["合流","幹へ吸収",C_YELLOW],["新バージョン","年輪",C_WHITE]];
+    ctx.shadowBlur=7; let y=950;
+    for(const [en,ja,col] of rows){
+      ctx.fillStyle=rgba(col,1); ctx.beginPath(); ctx.arc(CX-300,y-12,12,0,6.28); ctx.fill();
+      ctx.textAlign="left"; ctx.font="700 38px sans-serif"; ctx.fillStyle="#fff"; ctx.fillText(en,CX-262,y);
+      ctx.fillStyle="rgba(180,220,235,0.95)"; ctx.fillText("=  "+ja,CX+70,y);
+      ctx.textAlign="center"; y+=82;
+    }
+    ctx.restore();
+  }
+
+  // time-synced narration caption, centred slightly below the middle; persists until the next one
+  function drawSubtitle(front,t){
+    if(front<=0 || t>=T_REACH) return;   // hidden once the final message (reach/CTA) is shown
+    let c=null; for(const cap of captions){ if(front>=cap.i) c=cap; else break; }
+    if(!c) return;
+    const fade=clamp((front-c.i)/2.2,0,1);
+    const yC=1168, maxW=W-90;
+    ctx.save(); ctx.globalAlpha=fade; ctx.textAlign="center";
+    // main line (auto-shrink to fit width)
+    let fMain=54; ctx.font="800 "+fMain+"px sans-serif"; let wMain=ctx.measureText(c.text).width;
+    if(wMain>maxW){ fMain=Math.floor(fMain*maxW/wMain); wMain=maxW; }
+    let fSub=34, wSub=0; if(c.sub){ ctx.font="600 "+fSub+"px sans-serif"; wSub=ctx.measureText(c.sub).width;
+      if(wSub>maxW){ fSub=Math.floor(fSub*maxW/wSub); wSub=maxW; } }
+    const pw=Math.min(Math.max(wMain,wSub)+72, W-36), ph=c.sub?150:104;
+    rRect(CX-pw/2, yC-68, pw, ph, 18); ctx.fillStyle="rgba(6,12,18,0.76)"; ctx.fill();
+    ctx.lineWidth=2; ctx.strokeStyle="rgba(90,200,150,0.4)"; ctx.shadowBlur=0; ctx.stroke();
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_GREEN,0.7); ctx.shadowBlur=14; ctx.font="800 "+fMain+"px sans-serif";
+    ctx.fillText(c.text, CX, yC);
+    if(c.sub){ ctx.font="600 "+fSub+"px sans-serif"; ctx.fillStyle="rgba(195,235,210,0.96)"; ctx.shadowBlur=4; ctx.fillText(c.sub, CX, yC+58); }
+    ctx.restore();
+  }
+
+  // device-reach climax (26-31s)
+  let androidShown=0;
+  function drawReach(t){
+    if(t<T_REACH||t>=T_CTA)return;
+    const p=clamp((t-T_REACH)/0.6,0,1);
+    ctx.save();
+    ctx.fillStyle="rgba(0,0,0,"+(0.78*p)+")"; ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha=p; ctx.textAlign="center";
+    // headline
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_GREEN,0.9); ctx.shadowBlur=20; ctx.font="800 50px sans-serif";
+    ctx.fillText("オープンソースが", CX, 452);
+    ctx.fillStyle=rgba(C_GREEN,1); ctx.shadowColor=rgba(C_BLUE,0.9); ctx.font="900 66px sans-serif";
+    ctx.fillText("世界のコンピュータを動かす", CX, 532);
+    // big android counter: 3,000,000,000 devices = 30億 (count 0 -> 30)
+    const cp=clamp((t-T_REACH-0.4)/2.0,0,1);
+    androidShown = Math.round(easeOut(cp)*30);
+    const plus = cp>=1 ? "＋" : "";
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_BLUE,0.9); ctx.shadowBlur=24; ctx.font="900 124px sans-serif";
+    ctx.fillText(androidShown+"億"+plus, CX, 706);
+    ctx.font="700 28px sans-serif"; ctx.shadowBlur=6; ctx.fillStyle="rgba(200,235,255,0.92)";
+    ctx.fillText("スマホ（Androidアクティブ端末 ＝ Linuxカーネル）", CX, 752);
+    // domain table (label | value)
+    const rows=[
+      ["世界のスパコン TOP500", "100% が Linux"],
+      ["Webサーバ・クラウド", "大多数が Linux"],
+      ["車・家電・IoT・組込み", "数えきれないほど"]
+    ];
+    let y=850; ctx.shadowBlur=5;
+    for(const [la,va] of rows){
+      ctx.textAlign="right"; ctx.fillStyle=rgba(C_GREEN,1); ctx.font="800 34px sans-serif"; ctx.fillText(la, CX-22, y);
+      ctx.textAlign="left"; ctx.fillStyle="rgba(222,246,255,0.96)"; ctx.font="700 32px sans-serif"; ctx.fillText(va, CX+22, y);
+      y+=62;
+    }
+    ctx.textAlign="center"; ctx.fillStyle="rgba(150,190,210,0.8)"; ctx.font="600 20px sans-serif";
+    ctx.fillText("出典: Google I/O ・ TOP500.org（2017年以降ずっと100%）", CX, y+8);
+    // closing tagline
+    ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_GREEN,0.9); ctx.shadowBlur=14; ctx.font="800 34px sans-serif";
+    ctx.fillText("世界中の“無償の共同作業”が、", CX, 1190);
+    ctx.fillText("あなたの暮らしを支えている。", CX, 1238);
+    ctx.restore();
+  }
+
+  function drawCTA(t){
+    if(t<T_CTA)return; let a=clamp((t-T_CTA)/0.5,0,1);
+    ctx.save(); ctx.globalAlpha=a;
+    ctx.fillStyle="rgba(0,0,0,0.45)"; ctx.fillRect(0,0,W,H);           // full-screen dim
+    ctx.fillStyle="rgba(4,8,14,0.9)"; rRect(40,690,W-80,610,26); ctx.fill();  // opaque panel behind text
+    ctx.lineWidth=2; ctx.strokeStyle="rgba(90,200,150,0.35)"; ctx.stroke();
+    ctx.textAlign="center"; ctx.fillStyle="#fff"; ctx.shadowColor=rgba(C_GREEN,0.9); ctx.shadowBlur=18; ctx.font="800 52px sans-serif";
+    ctx.fillText("現在も進化中（最新 v7.0）", CX, 850);
+    ctx.fillStyle=rgba(C_GREEN,1); ctx.shadowColor=rgba(C_BLUE,0.9); ctx.font="900 66px sans-serif";
+    ctx.fillText("次はどのOSSを見る？", CX, 960);
+    const pulse=0.6+0.4*Math.sin(t*4); ctx.shadowBlur=12; ctx.lineWidth=3; ctx.font="800 44px sans-serif";
+    choice(CX,1080,"Python 🐍",C_BLUE,pulse); choice(CX,1190,"Chromium 🌐",C_GREEN,pulse);
+    ctx.restore();
+  }
+  function choice(cx,cy,label,col,pulse){
+    const w=560,h=84; ctx.strokeStyle=rgba(col,0.5+0.5*pulse); ctx.shadowColor=rgba(col,pulse);
+    rRect(cx-w/2,cy-h/2,w,h,18); ctx.stroke();
+    ctx.fillStyle="#fff"; ctx.textAlign="center"; ctx.textBaseline="middle"; ctx.fillText(label,cx,cy); ctx.textBaseline="alphabetic";
+  }
+  function rRect(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+
+  // ===== main loop =====
+  let startTime=null,lastTs=0;
+  function frame(ts){
+    if(startTime===null){startTime=ts;lastTs=ts;}
+    const t=((ts-startTime)/1000)%LOOP;
+    const dt=Math.min((ts-lastTs)/1000,0.05); lastTs=ts;
+
+    ctx.globalCompositeOperation="source-over"; ctx.fillStyle="rgba(0,0,0,0.22)"; ctx.fillRect(0,0,W,H);
+    const front=frontAt(t);
+    if(shakeT>0) shakeT-=dt;
+    if(impact){ impact.life-=dt; if(impact.life<=0) impact=null; }
+    drawBg(t);                                   // screen-space background
+    cam=computeCamera(t,front);
+    if(shakeT>0){ const amp=shakeT*55; cam.tx+=(Math.random()-0.5)*amp; cam.ty+=(Math.random()-0.5)*amp; }
+    drawTimeGuides(front);                        // half-year guide lines (behind tree)
+    ctx.save(); ctx.translate(cam.tx,cam.ty); ctx.scale(cam.z,cam.z);
+    drawRoots(front,t); drawTrunk(front,t); drawBranches(front);
+    updateRings(front,t,dt); drawParticles(front,t,dt,1.0);
+    ctx.restore();
+
+    drawVersionTags(front); drawECG(front,t); drawHUD(front); drawSubtitle(front,t);
+    drawHookTelop(t); drawIntro(t); drawReach(t); drawImpact(); drawCTA(t);
+    requestAnimationFrame(frame);
+  }
+
+  Promise.all([
+    fetch("data/kernel-history.json").then(r=>r.json()),
+    fetch("data/reach.json").then(r=>r.json())
+  ]).then(([h,re])=>{
+    HIST=h; REACH=re; build(); lastFront=NM-1; requestAnimationFrame(frame);
+  }).catch(err=>{ ctx.fillStyle="#fff"; ctx.font="28px sans-serif"; ctx.fillText("load error: "+err,60,200); console.error(err); });
+})();
+</script>
+</body>
+</html>

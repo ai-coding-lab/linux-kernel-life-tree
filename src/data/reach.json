@@ -1,0 +1,32 @@
+{
+  "meta": {
+    "title": "Linux device reach — external published sources",
+    "note": "git 由来ではない。一般視聴者向けに『Linuxは世界中の機械で動いている』を実発表値で示すための代理指標。総デバイス数の権威ある時系列は存在しないため、Android(=Linuxカーネル)アクティブ端末と TOP500 を錨にする。",
+    "sources": [
+      { "label": "Android 3B active devices (Google I/O 2021)", "url": "https://www.androidcentral.com/google-io-android-3-billion-active-devices" },
+      { "label": "Android 2B milestone (blog.google)", "url": "https://blog.google/products/android/2bn-milestone/" },
+      { "label": "Google I/O 2022 — 3B Android", "url": "https://9to5google.com/2022/05/11/google-io-2022-numbers/" },
+      { "label": "Linux 100% of TOP500 supercomputers", "url": "https://itsfoss.com/linux-runs-top-supercomputers/" },
+      { "label": "TOP500 OS family / Linux statistics", "url": "https://www.top500.org/statistics/details/osfam/1/" }
+    ]
+  },
+  "android_active": [
+    { "year": 2008, "devices": 0, "label": "Android登場" },
+    { "year": 2014, "devices": 1000000000, "label": "10億台" },
+    { "year": 2017, "devices": 2000000000, "label": "20億台" },
+    { "year": 2019, "devices": 2500000000, "label": "25億台" },
+    { "year": 2021, "devices": 3000000000, "label": "30億台" },
+    { "year": 2026, "devices": 3000000000, "label": "30億台超" }
+  ],
+  "top500_linux_pct": [
+    { "year": 1998, "pct": 0 },
+    { "year": 2010, "pct": 91 },
+    { "year": 2017, "pct": 100 },
+    { "year": 2026, "pct": 100 }
+  ],
+  "headline": {
+    "android": { "value": "30億台＋", "caption": "Androidアクティブ端末（Google発表 / Android = Linuxカーネル）" },
+    "top500": { "value": "100%", "caption": "世界のスパコン TOP500（2017年以降ずっとLinux）" },
+    "extra": "Webサーバ・クラウドの大多数もLinux"
+  }
+}
